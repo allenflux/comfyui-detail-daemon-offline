@@ -21,3 +21,19 @@ Exact upstream Git commit: [3394e44afea04ed0188fb37b21f0d9952469766b](https://gi
 - Manager 4.6 and comfy-cli 1.29.0 rejected an incorrect ZIP digest and installed the validated artifact without pip, uv or node install hooks. The tool and application Python distributions were unchanged.
 - ComfyUI registered the expected node IDs with external networking disabled.
 - Representative workflow passed: preview manual sigmas with Pillow.
+
+## Memory checks in 1.2.1
+
+Based on private Registry 1.2.0 (SHA-256 `2a7ceb0a3e3e82e4f6e30ff6b8969129df36a6a019cbd7b790c9227252284be9`). Sigma schedules, preview drawing and encoding, sampler metadata transfers, and clone/multiply paths check additional memory before allocating. The preview omits a redundant copy and loop that were not used to produce its image. The wrapped model preserves ComfyUI’s own model-loading and OOM handling.
+
+Maintenance repository: https://github.com/allenflux/comfyui-detail-daemon-offline
+Upstream repository: https://github.com/Jonseed/ComfyUI-Detail-Daemon
+
+## Memory acceptance
+
+- Workflow checks ran without external network on Linux x86_64, Python 3.12 and PyTorch CPU.
+- The real ComfyUI RAM guard accepted a request at its estimated budget and rejected a request one byte above the injected available RAM, before the guarded allocation. The next small workflow succeeded in the same service process.
+- Probed guard: Detail Daemon sigma schedule (200 bytes).
+- Observed service and container metrics: cgroup_limit=2621440000 bytes, cgroup_peak=530612224 bytes, VmHWM:	  560376 kB, oom_kill_delta=0.
+- CUDA budget refusal and CUDA OOM recovery were tested by injection. Physical CUDA peak memory and model-dependent inference were outside this test.
+- Representative workflow passed: preview manual sigmas with Pillow.

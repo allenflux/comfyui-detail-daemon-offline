@@ -9,6 +9,11 @@ from PIL import Image, ImageDraw
 import folder_paths
 import random
 import os
+import math
+import struct
+import sys
+
+from ._offline_memory import check_allocation, tensor_bytes
 
 
 # Schedule creation function from https://github.com/muerrilla/sd-webui-detail-daemon
@@ -24,6 +29,12 @@ def make_detail_daemon_schedule(
     fade,
     smooth,
 ):
+    if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in (start, end, bias)):
+        raise ValueError("Detail Daemon schedule start, end, and bias must be between 0 and 1.")
+    # The schedule and both ramps can overlap with two NumPy ufunc results.
+    check_allocation(5 * steps * np.dtype(np.float64).itemsize, "cpu", "Detail Daemon sigma schedule")
+    if steps <= 0:
+        return np.empty(0, dtype=np.float64)
     start = min(start, end)
     mid = start + bias * (end - start)
     multipliers = np.zeros(steps)
@@ -128,16 +139,9 @@ class DetailDaemonGraphSigmasNode:
         smooth,
         cfg_scale,
     ):
-        # Create a copy of the input sigmas using clone() for tensors to avoid modifying the original
-        sigmas = sigmas.clone()
-
-        # Derive the number of steps from the length of sigmas minus 1 (ignore the final sigma)
-        steps = len(sigmas) - 1  # 21 sigmas, 20 steps
-        actual_steps = steps
-
-        # Create the schedule using the number of steps
+        # Preview depends on the count, not on modified sigma values.
         schedule = make_detail_daemon_schedule(
-            actual_steps,
+            len(sigmas) - 1,
             start,
             end,
             bias,
@@ -148,22 +152,6 @@ class DetailDaemonGraphSigmasNode:
             fade,
             smooth,
         )
-
-        # Debugging: print schedule and sigmas lengths to verify alignment
-        print(
-            f"Number of sigmas: {len(sigmas)}, Number of schedule steps: {len(schedule)}",
-        )
-
-        # Iterate over the sigmas, except for the last one (which we assume is 0 and leave untouched)
-        for idx in range(steps):
-            multiplier = schedule[idx] * 0.1
-
-            # Debugging: print each index and sigma to track what's being adjusted
-            print(f"Adjusting sigma at index {idx} with multiplier {multiplier}")
-
-            sigmas[idx] *= (
-                1 - multiplier * cfg_scale
-            )  # Adjust each sigma in "both" mode
 
         # Create the plot for visualization
         image = self.plot_schedule(schedule)
@@ -177,6 +165,7 @@ class DetailDaemonGraphSigmasNode:
         )
         filename = f"{filename}_{counter:05}_.png"
         file_path = os.path.join(full_output_folder, filename)
+        check_allocation(4 * image.width * image.height, "cpu", "Detail Daemon preview PNG")
         image.save(file_path, compress_level=1)
 
         return {
@@ -190,10 +179,15 @@ class DetailDaemonGraphSigmasNode:
 
     @staticmethod
     def plot_schedule(schedule) -> Image:
-        image = Image.new("RGB", (600, 400), "white")
-        draw = ImageDraw.Draw(image)
         left, top, right, bottom = 84, 54, 566, 334
         width, height = right - left, bottom - top
+        # Pillow RGB internally uses four bytes per pixel. Count both canvases,
+        # two axis-label buffers and the Python/native point arrays.
+        canvas_bytes = 4 * (600 * 400 + (width + 1) * (height + 1) + 2 * 122 * 18)
+        point_bytes = sys.getsizeof((0, 0)) + 2 * sys.getsizeof(0) + 3 * struct.calcsize("P")
+        check_allocation(canvas_bytes + len(schedule) * point_bytes, "cpu", "Detail Daemon preview graph")
+        image = Image.new("RGB", (600, 400), "white")
+        draw = ImageDraw.Draw(image)
         plot = Image.new("RGB", (width + 1, height + 1), "white")
         grid = ImageDraw.Draw(plot)
         last_step = max(len(schedule) - 1, 1)
@@ -252,6 +246,7 @@ def get_dd_schedule(
         return 0.0
     # First, we find the index of the closest sigma in the list to what the model was
     # called with.
+    check_allocation(2 * tensor_bytes(sigmas[:-1]), sigmas.device, "Detail Daemon sigma lookup")
     deltas = (sigmas[:-1] - sigma).abs()
     idx = int(deltas.argmin())
     if (
@@ -276,6 +271,14 @@ def get_dd_schedule(
     return torch.lerp(dd_schedule[idxlow], dd_schedule[idxhigh], ratio).item()
 
 
+def max_sigma_value(sigma):
+    check_allocation(sigma.element_size(), sigma.device, "Detail Daemon maximum sigma")
+    value = sigma.max().detach()
+    if value.device.type != "cpu":
+        check_allocation(value.element_size(), "cpu", "Detail Daemon maximum sigma transfer")
+    return float(value.cpu())
+
+
 def detail_daemon_sampler(
     model: object,
     x: torch.Tensor,
@@ -293,19 +296,24 @@ def detail_daemon_sampler(
         cfg_scale = (
             float(maybe_cfg_scale) if isinstance(maybe_cfg_scale, (int, float)) else 1.0
         )
+    schedule = dds_make_schedule(len(sigmas) - 1)
+    check_allocation(len(schedule) * torch.float32.itemsize, "cpu", "Detail Daemon sampler schedule tensor")
     dd_schedule = torch.tensor(
-        dds_make_schedule(len(sigmas) - 1),
+        schedule,
         dtype=torch.float32,
         device="cpu",
     )
-    sigmas_cpu = sigmas.detach().clone().cpu()
+    del schedule
+    check_allocation(tensor_bytes(sigmas), "cpu", "Detail Daemon sampler sigma snapshot")
+    sigmas_cpu = sigmas.detach().to(device="cpu", copy=True)
     sigma_max, sigma_min = float(sigmas_cpu[0]), float(sigmas_cpu[-1]) + 1e-05
 
     def model_wrapper(x: torch.Tensor, sigma: torch.Tensor, **extra_args: dict):
-        sigma_float = float(sigma.max().detach().cpu())
+        sigma_float = max_sigma_value(sigma)
         if not (sigma_min <= sigma_float <= sigma_max):
             return model(x, sigma, **extra_args)
         dd_adjustment = get_dd_schedule(sigma_float, sigmas_cpu, dd_schedule) * 0.1
+        check_allocation(tensor_bytes(sigma), sigma.device, "Detail Daemon adjusted sigma")
         adjusted_sigma = sigma * max(1e-06, 1.0 - dd_adjustment * cfg_scale)
         return model(x, adjusted_sigma, **extra_args)
 
@@ -495,6 +503,7 @@ class MultiplySigmas:
 
     def simple_output(self, sigmas, factor, start, end):
         # Clone the sigmas to ensure the input is not modified (stateless)
+        check_allocation(tensor_bytes(sigmas), sigmas.device, "Detail Daemon multiply sigmas copy")
         sigmas = sigmas.clone()
         
         total_sigmas = len(sigmas)
@@ -526,8 +535,9 @@ def lying_sigma_sampler(
     del ms
 
     def model_wrapper(x, sigma, **extra_args):
-        sigma_float = float(sigma.max().detach().cpu())
+        sigma_float = max_sigma_value(sigma)
         if end_sigma <= sigma_float <= start_sigma:
+            check_allocation(tensor_bytes(sigma), sigma.device, "Detail Daemon lying sampler sigma")
             sigma = sigma * (1.0 + lss_dishonesty_factor)
         return model(x, sigma, **extra_args)
 
